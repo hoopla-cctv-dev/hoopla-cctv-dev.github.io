@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>CCTV Checklist — Field Ready</title>
+<title>CCTV Checklist — v1.1.0-dev.1</title>
 <meta name="theme-color" content="#0b132b"/>
 
 <style>
@@ -45,14 +45,38 @@ small.muted{color:#667;display:block;margin-top:6px}
 .gallery-index{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 4px}
 .gallery-index .pill{padding:6px 10px;border-radius:999px;background:#eef2ff;border:1px solid #d6defc;cursor:pointer}
 .gallery-index .pill small{opacity:.7}
+/* Reliability build controls */
+.project-controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.project-controls button{min-height:44px}
+.save-status{position:sticky;top:0;z-index:100;min-height:24px;font-size:.9rem;overflow-wrap:anywhere;color:#146c43;background:#fff;border:1px solid #dfe3ee;border-radius:10px;padding:9px 12px;margin:0 0 12px;box-shadow:0 2px 8px rgba(0,0,0,.08)}
+.save-status[data-kind="error"]{color:#a51332;font-weight:700}
+.save-status[data-kind="pending"]{color:#875900}
+#storageWarning{font-size:.85rem;color:#875900}
+#version{font-size:.85rem;color:#cbd5e1}
+main{padding-bottom:110px}
 </style>
 </head>
 <body>
   <header>
     <h1>CCTV Pre-Installation Checklist</h1>
+    <div id="version">v1.1.0-dev.1 — TEST BUILD</div>
   </header>
 
   <main>
+    <section class="card">
+      <h2>Walkthrough projects</h2>
+      <div class="project-controls">
+        <button class="primary" id="btnNewProject">New Walkthrough</button>
+        <button id="btnRefreshProjects">Resume / Refresh List</button>
+      </div>
+      <label>Current walkthrough
+        <select id="projectSelect" aria-label="Current walkthrough"></select>
+      </label>
+      <div id="storageWarning"></div>
+      <small class="muted">Projects are saved on this device. Export a JSON backup regularly. Test with fictional information only.</small>
+    </section>
+    <div id="saveStatus" class="save-status" role="status" aria-live="polite" data-kind="pending">Opening local storage…</div>
+    <div id="editor" inert>
     <!-- Customer Profile -->
     <section class="card">
       <h2>Customer Profile</h2>
@@ -103,12 +127,13 @@ small.muted{color:#667;display:block;margin-top:6px}
       <button id="btnExportSave">Export Save</button>
       <button id="btnImportSave">Import Save</button>
       <button id="btnZipPhotos">Download All Photos (ZIP)</button>
-      <button id="btnReset" class="danger">Reset</button>
+      <button id="btnReset" class="danger">Reset Current Walkthrough</button>
     </section>
+    </div>
   </main>
 
   <!-- Floating FABs -->
-  <div class="fab-group">
+  <div class="fab-group" id="fabGroup" inert>
     <button id="btnFabAdd" class="fab" title="Add gallery">＋ Gallery</button>
     <button id="btnTop" class="fab" aria-label="Back to top">↑ Top</button>
   </div>
@@ -118,24 +143,98 @@ small.muted{color:#667;display:block;margin-top:6px}
   <!-- JSZip for ZIP downloads -->
   <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js" crossorigin="anonymous"></script>
 
+  <script src="storage.js"></script>
   <script>
   // ---------- State ----------
-  let state = {
-    customer: {
-      name: '', address: '',
-      contactName: '', contactPhone: '', contactEmail: '',
-      notes: ''
-    },
-    galleries: []
-  };
-
-  const el = (id) => document.getElementById(id);
+  let state = WalkthroughStore.blank();
+  const el = id => document.getElementById(id);
   const galleriesEl = el('galleries');
   const galleryIndexEl = el('galleryIndex');
-
-  // ---------- Init ----------
-  load();
-  render();
+  let project = null, pending = null, saving = null, dirty = false, switching = false;
+  let photoCache = new Map();
+  let ready = false, mediaBusy = false, operationError = false;
+  const setStatus = (message,kind='ok') => {
+    el('saveStatus').textContent=message; el('saveStatus').dataset.kind=kind;
+  };
+  function setControls(){
+    const blocked = !ready || switching || mediaBusy;
+    el('editor').inert = blocked; el('fabGroup').inert=blocked;
+    for(const key of ['btnNewProject','btnRefreshProjects','projectSelect'])el(key).disabled=blocked;
+  }
+  function showSaved() {
+    setStatus('Saved locally · '+new Date(project.updatedAt).toLocaleTimeString());
+    const option=Array.from(el('projectSelect').options).find(o=>o.value===project.id);
+    if(option)option.textContent=(state.customer.name||'Untitled walkthrough')+' · '+state.galleries.length+' galleries · '+new Date(project.updatedAt).toLocaleString();
+  }
+  async function updateList(){
+    const rows = await WalkthroughStore.list();
+    const select = el('projectSelect');
+    select.replaceChildren();
+    for(const r of rows){
+      const opt=document.createElement('option');opt.value=r.id;
+      opt.textContent=(r.name||'Untitled walkthrough')+' · '+r.galleries+' galleries · '+new Date(r.updatedAt).toLocaleString();
+      select.append(opt);
+    }
+    select.value=project?.id||'';
+  }
+  async function storageEstimate(){
+    try{const e=await navigator.storage?.estimate();if(e?.quota){const pct=100*e.usage/e.quota;el('storageWarning').textContent=pct>=75?'Device browser storage is '+Math.round(pct)+'% used. Export backups and free space before continuing.':'';}}catch{}
+  }
+  function installProject(p){
+    project=p; state=p.state; dirty=false; pending=null; photoCache=new Map(); operationError=false; render(); showSaved();
+  }
+  async function boot(){
+    setControls();
+    try{installProject(await WalkthroughStore.initialize());await updateList();ready=true;storageEstimate();}
+    catch(e){
+      setStatus('Unable to open walkthrough storage: '+e.message+' Do not clear browser data.','error');
+      // Offer original legacy export without editing or destroying the migration source.
+      try{const raw=localStorage.getItem('cctv-checklist');if(raw){const b=document.createElement('button');b.textContent='Download original stored data';b.onclick=()=>downloadBlob('legacy-walkthrough-recovery.json',new Blob([raw],{type:'application/json'}));el('storageWarning').append(b);}}catch{}
+    }finally{setControls();}
+  }
+  function save(){
+    if(!ready||!project)return Promise.resolve(false);
+    dirty=true;
+    setStatus('Saving…','pending');
+    try{
+      pending=WalkthroughStore.pack(state,photoCache);
+      const used=new Set(state.galleries.flatMap(g=>g.photos));
+      for(const src of photoCache.keys())if(!used.has(src))photoCache.delete(src);
+      operationError=false;
+    }catch(e){pending=null;operationError=true;setStatus('NOT SAVED — '+e.message+'. Export Save to protect your work.','error');return Promise.resolve(false);}
+    if(!saving){
+      saving=(async()=>{
+        try{
+          while(pending){
+            const snapshot=pending;pending=null;
+            const r=await WalkthroughStore.save(project.id,project.revision,snapshot);
+            Object.assign(project,r);
+          }
+          if(operationError)return false;
+          dirty=false;showSaved();storageEstimate();
+          return true;
+        }catch(e){pending=null;dirty=true;setStatus('NOT SAVED — '+e.message+'. Export Save to protect your work; retry Save.','error');return false;}
+        finally{saving=null;}
+      })();
+    }
+    return saving;
+  }
+  async function flush(){if(saving)await saving;return !dirty||await save();}
+  async function changeProject(action){
+    if(!ready||switching||mediaBusy)return;
+    switching=true;setControls();
+    try{
+      if(!await flush())throw Error('Current walkthrough could not be saved. Export it before continuing.');
+      const p=await action();installProject(p);await updateList();window.scrollTo(0,0);
+    }catch(e){setStatus(e.message,'error');el('projectSelect').value=project?.id||'';alert(e.message);}
+    finally{switching=false;setControls();}
+  }
+  el('btnNewProject').onclick=()=>changeProject(()=>WalkthroughStore.create(WalkthroughStore.blank()));
+  el('btnRefreshProjects').onclick=()=>updateList().catch(e=>setStatus(e.message,'error'));
+  el('projectSelect').onchange=e=>{const target=e.target.value;if(target===project?.id)return;changeProject(async()=>{
+    const p=await WalkthroughStore.load(target);await WalkthroughStore.select(target);return p;
+  });};
+  window.addEventListener('beforeunload',e=>{if(dirty||mediaBusy){e.preventDefault();e.returnValue='';}});
 
   // Live-sync customer fields
   el('customerName').addEventListener('input', e => { state.customer.name = e.target.value; save(); });
@@ -150,15 +249,14 @@ small.muted{color:#667;display:block;margin-top:6px}
   el('btnAddGallery').addEventListener('click', addGalleryHandlers);
   el('btnFabAdd').addEventListener('click', addGalleryHandlers);
 
-  el('btnExport').addEventListener('click', generatePDF);
-  el('btnSave').addEventListener('click', () => { save(); toast('Saved'); });
+  el('btnExport').addEventListener('click', () => generatePDF().catch(e=>alert('PDF export failed: '+e.message)));
+  el('btnSave').addEventListener('click', async () => { if(await save()) { toast('Saved'); updateList().catch(console.warn); } });
   el('btnExportSave').addEventListener('click', exportSave);
   el('btnImportSave').addEventListener('click', importSave);
-  el('btnZipPhotos').addEventListener('click', downloadAllPhotosZip);
+  el('btnZipPhotos').addEventListener('click', () => downloadAllPhotosZip().catch(e=>alert('Photo ZIP export failed: '+e.message)));
   el('btnReset').addEventListener('click', () => {
-    if (confirm('Clear all data?')) {
-      state = { customer:{name:'',address:'',contactName:'',contactPhone:'',contactEmail:'',notes:''}, galleries:[] };
-      save(); render();
+    if (confirm('Clear only the current walkthrough? Export a backup first. Other saved walkthroughs will remain.')) {
+      state = WalkthroughStore.blank(); save(); render();
     }
   });
   el('btnTop').addEventListener('click', () => { window.scrollTo({ top: 0, behavior: 'smooth' }); });
@@ -168,6 +266,7 @@ small.muted{color:#667;display:block;margin-top:6px}
     const name = prompt('Enter gallery name:');
     if (!name) return;
     state.galleries.push({
+      id: WalkthroughStore.id(),
       name: name.trim(),
       actions: { add:false, replace:false, relocate:false, remove:false },
       note: '',
@@ -316,46 +415,39 @@ small.muted{color:#667;display:block;margin-top:6px}
   }
 
   async function addPhoto(index){
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = 'image/*';
-    input.capture = 'environment';
-    input.onchange = async e => {
-      const file = e.target.files && e.target.files[0];
-      if (!file) return;
-
-      try {
-        let orientedAlready = false;
-        try { await createImageBitmap(file, { imageOrientation: 'from-image' }); orientedAlready = true; } catch {}
-
-        const fixedDataUrl = await fixImageOrientationAndScale(file, { maxDim: 1400, quality: 0.80, skipOrientation: orientedAlready });
-        state.galleries[index].photos.push(fixedDataUrl);
-        save(); render();
-
-        const scroller = document.getElementById('photos-' + index);
-        if (scroller) scroller.scrollTop = scroller.scrollHeight;
-      } catch (err) {
-        console.warn('Image normalize failed; falling back to raw', err);
-        const reader = new FileReader();
-        reader.onload = () => { state.galleries[index].photos.push(reader.result); save(); render(); };
-        reader.readAsDataURL(file);
-      }
+    const galleryId=state.galleries[index].id, projectId=project.id;
+    const input=document.createElement('input');
+    input.type='file';input.accept='image/*';input.capture='environment';
+    input.onchange=async e=>{
+      const file=e.target.files?.[0];if(!file)return;
+      if(project.id!==projectId||!state.galleries.find(g=>g.id===galleryId)||switching||mediaBusy){alert('The active gallery changed. Please select the photo again.');return;}
+      mediaBusy=true;setControls();setStatus('Processing photo…','pending');
+      try{
+        let src;
+        try{
+          let orientedAlready=false;
+          try{const bitmap=await createImageBitmap(file,{imageOrientation:'from-image'});bitmap.close();orientedAlready=true;}catch{}
+          src=await fixImageOrientationAndScale(file,{maxDim:1400,quality:.80,skipOrientation:orientedAlready});
+        }catch(err){
+          console.warn('Image normalize failed; falling back to raw',err);
+          src=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=()=>reject(r.error);r.readAsDataURL(file);});
+        }
+        WalkthroughStore.normalize({customer:state.customer,galleries:[{id:galleryId,name:'',note:'',actions:{},photos:[src]}]});
+        const g=state.galleries.find(g=>g.id===galleryId);
+        if(!g||project.id!==projectId)throw Error('Active gallery changed');
+        g.photos.push(src);render();await save();
+        const i=state.galleries.indexOf(g);document.getElementById('gal-'+i)?.scrollIntoView({block:'nearest'});
+        const scroller=el('photos-'+i);if(scroller)scroller.scrollTop=scroller.scrollHeight;
+      }catch(e){setStatus('Photo not saved: '+e.message,'error');alert('Photo could not be added. '+e.message);}
+      finally{mediaBusy=false;setControls();}
     };
     input.click();
   }
 
-  // ---------- Storage ----------
-  function save(){ try{ localStorage.setItem('cctv-checklist', JSON.stringify(state)); }catch(e){ console.warn(e); } }
-  function load(){
-    try{
-      const raw = localStorage.getItem('cctv-checklist');
-      if (raw) state = JSON.parse(raw);
-    }catch(e){ console.warn('Failed to load state', e); }
-  }
-
+  // ---------- Backup and export ----------
   function exportSave(){
     try{
-      const data = JSON.stringify(state, null, 2);
+      const data = JSON.stringify({schemaVersion:1,...state}, null, 2);
       const blob = new Blob([data], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -370,28 +462,14 @@ small.muted{color:#667;display:block;margin-top:6px}
   }
 
   function importSave(){
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = 'application/json';
-    input.onchange = e => {
-      const file = e.target.files && e.target.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        try{
-          const obj = JSON.parse(reader.result);
-          if (!obj || typeof obj !== 'object' || !obj.customer || !Array.isArray(obj.galleries)){
-            throw new Error('Invalid save file');
-          }
-          state = obj; save(); render(); toast('Save imported');
-        } catch(err){
-          console.warn(err);
-          alert('Could not import that file. Is it a valid checklist JSON export?');
-        }
-      };
-      reader.readAsText(file);
-    };
-    input.click();
+    const input=document.createElement('input'); input.type='file';input.accept='application/json,.json';
+    input.onchange=async e=>{
+      const file=e.target.files?.[0];if(!file)return;
+      try{
+        const imported=WalkthroughStore.normalize(JSON.parse(await file.text()));
+        await changeProject(()=>WalkthroughStore.create(imported));
+      }catch(err){alert('Could not import backup. Existing projects were not changed. '+err.message);}
+    };input.click();
   }
 
   // ---------- ZIP download of all photos ----------
@@ -416,13 +494,15 @@ small.muted{color:#667;display:block;margin-top:6px}
     const zip = new JSZip();
     const safe = s => (s || 'Customer').replace(/[^\w\-]+/g, '_').slice(0,60);
 
-    let count = 0;
+    let count = 0; const usedFolders=new Set();
     for (const g of state.galleries){
-      const folder = zip.folder(safe(g.name) || 'Gallery');
+      const base=safe(g.name)||'Gallery';let folderName=base,n=2;while(usedFolders.has(folderName.toLowerCase()))folderName=base+'_'+n++;usedFolders.add(folderName.toLowerCase());
+      const folder = zip.folder(folderName);
       for (let i=0;i<g.photos.length;i++){
         const src = g.photos[i];
         const blob = dataURLtoBlob(src);
-        folder.file(`${safe(state.customer.name)}_${safe(g.name)}_${i+1}.jpg`, blob);
+        const ext=({'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/gif':'gif','image/bmp':'bmp','image/heic':'heic','image/heif':'heif','image/avif':'avif'})[blob.type]||'img';
+        folder.file(`${safe(state.customer.name)}_${folderName}_${i+1}.${ext}`, blob);
         count++;
       }
     }
@@ -437,6 +517,7 @@ small.muted{color:#667;display:block;margin-top:6px}
 
   // ---------- PDF ----------
   async function generatePDF(){
+    if(!window.jspdf){alert('PDF library unavailable. Reconnect to the internet and reload after exporting a backup.');return;}
     const { jsPDF } = window.jspdf;
     const doc = new jsPDF({ unit:'pt', format:'a4' });
 
@@ -524,7 +605,7 @@ small.muted{color:#667;display:block;margin-top:6px}
           ['Remove', !!g.actions.remove],
         ];
         doc.setFont('helvetica','normal'); doc.setFontSize(11);
-        const actionLine = actions.filter(a => a[1]).map(a => `✓ ${a[0]}`).join('   ');
+        const actionLine = actions.filter(a => a[1]).map(a => a[0]).join(' · ');
         if (actionLine){ doc.text(actionLine, M, y); y += 16; }
 
         // Notes
@@ -654,7 +735,12 @@ small.muted{color:#667;display:block;margin-top:6px}
       let cx = x + Math.max(0, (usableWidth - totalW) / 2);
 
       for (const src of row){
-        try { doc.addImage(src, 'JPEG', cx, cy, thumbW, thumbH); } catch {}
+        try {
+          const image=doc.getImageProperties(src);
+          const scale=Math.min(thumbW/image.width,thumbH/image.height);
+          const w=image.width*scale,h=image.height*scale;
+          doc.addImage(src, image.fileType, cx+(thumbW-w)/2, cy+(thumbH-h)/2, w,h);
+        } catch {doc.setFontSize(9);doc.text('Photo could not be rendered',cx,cy+thumbH/2);doc.setFontSize(11);}
         cx += thumbW + gap;
       }
       cy += thumbH + gap;
@@ -782,6 +868,7 @@ small.muted{color:#667;display:block;margin-top:6px}
 
     return canvas.toDataURL('image/jpeg', quality);
   }
+  boot();
   </script>
 </body>
 </html>
